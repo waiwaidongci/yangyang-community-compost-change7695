@@ -31,6 +31,7 @@ curl --fail http://127.0.0.1:18299/api/workflow
 5. 审核员检查 稳健双窗 CUSUM 变点检测 指标 `holdout_confirmed_share`。门槛为 ≥ 0.67，低质量输出只能拒绝。
 6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
 7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
+8. 审批通过的确认断点按 `## 运趟签收与晚到更正` 生成运趟趟单，车队逐趟累加 `cart_inbound_kg` 签收；晚到更正按原槽替换、重找断点并在已签重量约束下重分，趟单可回读。
 
 登录请求样例
 
@@ -55,6 +56,32 @@ curl --fail http://127.0.0.1:18299/api/auth/login \
 
 验证时可将额度设为 0、1、4，确认耗用数及未派发量；以固定无变化输入检查零候选行为；打乱行顺序并重新计算可比较断点槽号，移除任何中间槽号可复核间断处理。
 
+## 运趟签收与晚到更正
+
+审批通过运行的 `report.diagnostics.confirmed_boundaries` 即**获批断点**。断点槽归后一趟：边界槽 `b` 是后一趟的首个槽，前一趟止于 `b-1`。按槽位顺序用断点把连续记录切成固定趟数，逐趟累加 `cart_inbound_kg` 形成趟单交车队签收。
+
+| 动作 | 端点 | 权限 |
+|---|---|---|
+| 从已审批运行建趟单（重复创建返回同一趟单） | `POST /api/runs/{run_id}/trip-sheet` | analyst |
+| 按运行回读趟单 | `GET /api/runs/{run_id}/trip-sheet` | 任意登录角色 |
+| 建趟单（直接给 `dataset_id` 与 `boundaries`；省略 boundaries 则同步检测） | `POST /api/trip-sheets` | analyst |
+| 回读趟单（各趟起止槽、累加重量、签收数/签收人/时间、当前版本与最近重分结论） | `GET /api/trip-sheets/{sheet_id}` | 任意登录角色 |
+| 历史版本 | `GET /api/trip-sheets/{sheet_id}/versions` | 任意登录角色 |
+| 逐趟签收，重量由服务端按当前趟单累加并锁定 | `POST /api/trip-sheets/{sheet_id}/trips/{trip_no}/sign` | 任意登录角色 |
+| 按体签收别名 `{"trip_no": n, "note": "..."}` | `POST /api/trip-sheets/{sheet_id}/sign` | 任意登录角色 |
+| 提交晚到更正（批量 `{"records":[...]}` 或单条更正对象；`/correction` 同效） | `POST /api/trip-sheets/{sheet_id}/corrections` | analyst |
+
+更正记录以 `slot` 为原槽键替换该行，未提供的字段保留原值；随后用建单时的 `window_slots` 重跑稳健双窗 CUSUM，得到**本次确认断点**及强度。重分引擎在 `backend/src/domain/trips.py` 的 `solve_partition`（纯标准库，可直接单测）：
+
+- 趟数与趟序照旧，每个分界只能**留原位**或**移到本次任一确认断点**；分界保持严格递增，断点槽始终归后趟。
+- 每个已签趟按新读数、新分界重算的重量必须等于签收数（重量按十进制精确累加后规范化到 6 位小数，比较容差 `1e-6`）；未签趟无约束。
+- 可行分法的选优顺序：使用本次确认断点的分界数越多越好 → 所用确认断点的总 `confirmation_strength` 越高越好 → 槽位序列字典序确定兜底。动态规划按分界层保存到达每个位置的最优前缀，目标值可加且后续约束只依赖所选位置。
+- 有解：写入新的 `trip_sheet_versions` 版本并把更正后的行快照留在趟单上，`state=active`；已签趟重量不变且仍对齐签收数，未签趟按新重量签收。
+- 无解：保留最近有效趟单与版本（原趟单可继续回读，已签重量照认），更正批次与检测/无解结论写入 `trip_correction_events` 与审计，趟单置 `state=suspended`；此后新签收返回 `409 signing_paused`。再到的更正若能重新对上，会生成新版本并自动恢复 `active`。
+- 并发：签收与更正事务都先对 `trip_sheets` 行 `SELECT ... FOR UPDATE`，由 PostgreSQL 行锁确定先后。先提交的签收把重量变成硬约束，之后的更正必须满足；先提交的更正先产出新趟单，之后的签收按新读数重量签。同一趟并发签收由锁内复查与 `UNIQUE(sheet_id,trip_no)` 保证只有一条签收。
+
+本地验证：`cd backend && pytest tests/test_trips_domain.py` 覆盖槽归属、累加、选优、约束、无解与更正替换；`pytest tests/test_trips_api.py` 用 TestClient + 真实 PostgreSQL/Redis 覆盖建单、签收、无解挂起/恢复、403/422、审批运行建单以及签收/更正并发排序（服务不可用时该文件自动 skip）。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -70,8 +97,8 @@ curl --fail http://127.0.0.1:18299/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛和样本；`trips.py` 是运趟分界与签收约束重分引擎（`trip_sheet.py` 为同名门面）。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；运趟接口见 `routes/trips.py`，运趟表见 `migrations/002_trip_sheets.sql`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
